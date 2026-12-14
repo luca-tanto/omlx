@@ -185,6 +185,8 @@ def verify_attention(queries, keys, values, *, cache, scale, mask):
             type(cache) in (BatchKVCache, KVCache, LMBatchKVCache, LMKVCache)
             or getattr(type(cache), "_omlx_mtp_verify_attention_cache", False)
         )
+        or not isinstance(keys, mx.array)
+        or not isinstance(values, mx.array)
         or queries.ndim != 4
         or keys.ndim != 4
         or values.ndim != 4

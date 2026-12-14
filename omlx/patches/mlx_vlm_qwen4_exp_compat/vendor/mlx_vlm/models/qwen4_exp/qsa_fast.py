@@ -66,7 +66,9 @@ def _native_causal_query_chunk(key_tokens: int) -> int:
         return 4096
     if key_tokens <= 65536:
         return 2048
-    return 1024
+    if key_tokens <= 262144:
+        return 1024
+    return 512
 
 
 # One decode row's QSA block selection. The indexer picks the top block_topk
@@ -1954,15 +1956,23 @@ def contiguous_causal_gathered_qsa(
     batch, actual_query_heads, query_tokens, actual_head_dim = queries.shape
     if actual_query_heads != num_query_heads or actual_head_dim != head_dim:
         raise ValueError("QSA queries do not match the configured geometry")
-    if keys.ndim != 4 or values.shape != keys.shape:
-        raise ValueError("QSA keys and values must be matching rank-four arrays")
-    if keys.shape[0] != batch or keys.shape[1:] != (
-        num_key_value_heads,
-        keys.shape[2],
-        head_dim,
-    ):
-        raise ValueError("QSA K/V do not match the configured geometry")
-    key_tokens = keys.shape[2]
+    is_quantized_kv = isinstance(keys, (tuple, list)) and isinstance(values, (tuple, list))
+    if is_quantized_kv:
+        if len(keys) != 3 or len(values) != 3 or keys[0].ndim != 4 or values[0].shape != keys[0].shape:
+            raise ValueError("QSA quantized K/V must be matching 3-tuples of rank-four arrays")
+        if keys[0].shape[0] != batch or keys[0].shape[1] != num_key_value_heads:
+            raise ValueError("QSA quantized K/V do not match the configured geometry")
+        key_tokens = keys[0].shape[2]
+    else:
+        if keys.ndim != 4 or values.shape != keys.shape:
+            raise ValueError("QSA keys and values must be matching rank-four arrays")
+        if keys.shape[0] != batch or keys.shape[1:] != (
+            num_key_value_heads,
+            keys.shape[2],
+            head_dim,
+        ):
+            raise ValueError("QSA K/V do not match the configured geometry")
+        key_tokens = keys.shape[2]
     if query_tokens > key_tokens:
         raise ValueError("QSA query length cannot exceed cached key length")
     if index_queries.ndim != 4 or index_queries.shape[:2] != (
@@ -1990,7 +2000,17 @@ def contiguous_causal_gathered_qsa(
         # K/V tensor. Use wider tiles while the FP32 score sheet stays bounded
         # to 128 MiB through 64K keys, then preserve the 1,024-row long-context
         # tile (256 MiB at the model's 256K context limit).
-        if (
+        if is_quantized_kv:
+            if (
+                queries.shape[1] == 16
+                and queries.shape[3] == 256
+                and keys[0].shape[1] == 2
+                and queries.dtype in {mx.float16, mx.bfloat16}
+            ):
+                query_chunk = max(
+                    query_chunk, _native_causal_query_chunk(key_tokens)
+                )
+        elif (
             queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
             and queries.shape[3] == 256
             and keys.shape[1] == 2
@@ -2115,6 +2135,27 @@ def contiguous_causal_gathered_qsa(
                 selected_block_rows = mx.sort(selected_block_rows, axis=-1)
 
             selected_count = mx.minimum(complete_counts, block_budget)
+
+            if is_quantized_kv:
+                from . import qsa_batch_rows
+
+                q8_output = qsa_batch_rows.sparse_gqa_q8_prefill(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                    compress_ratio=ratio,
+                    block_topk=block_budget,
+                    scale=head_dim**-0.5,
+                )
+                if q8_output is not None:
+                    outputs.append(q8_output)
+                    continue
+                # Fallback if geometry outside Q8 kernel contract: dequantize once.
+                keys = mx.dequantize(*keys, group_size=64, bits=8).astype(queries.dtype)
+                values = mx.dequantize(*values, group_size=64, bits=8).astype(queries.dtype)
+                is_quantized_kv = False
 
             nax_output = _nax_sparse_gqa_attention(
                 queries[:, :, start:stop],

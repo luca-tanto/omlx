@@ -1464,6 +1464,7 @@ _TURBOQUANT_KV_CACHE_TYPES = frozenset(
         "BatchAffine4KVCache",
         "Affine8KVCache",
         "BatchAffine8KVCache",
+        "QSAQuantizedKVCache",
     }
 )
 
@@ -1478,9 +1479,11 @@ def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
 
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
     """Cache layer counted by TurboQuant's skip-last full-attention rule."""
-    return isinstance(
-        cache_obj, (_MLXKVCache, _vlm_cache.KVCache)
-    ) or _is_turboquant_kv_cache(cache_obj)
+    return (
+        isinstance(cache_obj, (_MLXKVCache, _vlm_cache.KVCache))
+        or type(cache_obj).__name__ == "QSAKVCache"
+        or _is_turboquant_kv_cache(cache_obj)
+    )
 
 
 class _BoundaryStoreUnavailable(Exception):
@@ -4324,17 +4327,22 @@ class Scheduler:
             return False
 
         def _ok(c: Any) -> bool:
+            class_name = type(c).__name__
+            if (
+                getattr(self, "_turboquant_kv_scheme", "turboquant") == "affine8"
+                and class_name in ("QSAKVCache", "QSAQuantizedKVCache")
+            ):
+                return True
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
-                type(c).__name__ == "RingSlidingKVCache"
+                class_name == "RingSlidingKVCache"
             ):
                 return False
             if isinstance(c, (KVCache, _vlm_cache.KVCache)):
                 return True
             if isinstance(c, (ArraysCache, _vlm_cache.ArraysCache)):
                 return True
-            class_name = type(c).__name__
             if class_name in (
                 "SizedArraysCache",
                 "RotatingKVCache",
@@ -4402,7 +4410,14 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if scheme == "affine8" and type(cache_obj).__name__ == "QSAKVCache":
+                if i == last_kv_idx:
+                    continue
+                prompt_cache[i] = cache_obj.to_quantized(
+                    group_size=64, bits=int(bits)
+                )
+                converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
                 prompt_cache[i] = cache_class(bits=bits)
@@ -4446,7 +4461,14 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if scheme == "affine8" and type(cache_obj).__name__ == "QSAKVCache":
+                if i == last_kv_idx:
+                    continue
+                prompt_cache[i] = cache_obj.to_quantized(
+                    group_size=64, bits=int(bits)
+                )
+                converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
                 if restored_prefix is not None:
                     prompt_cache[i] = _requantize_onto_restored_prefix(
@@ -4597,9 +4619,10 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
-            # Runtime gathers only on the exact float QSAKVCache type.
+            # Runtime gathers on QSAKVCache and direct-Q8 QSAQuantizedKVCache.
             if not qsa_caches or any(
-                type(cache).__name__ != "QSAKVCache" for cache in qsa_caches
+                type(cache).__name__ not in ("QSAKVCache", "QSAQuantizedKVCache")
+                for cache in qsa_caches
             ):
                 return False
         monitor = getattr(self, "memory_monitor", None)
@@ -17286,8 +17309,27 @@ class Scheduler:
                 kv_bytes_per_token = estimate_qwen4_exp_kv_bytes_per_token(
                     config,
                     cache_list_for_tq,
-                    base_dtype_size,
+                    dtype_size if affine_prefill else base_dtype_size,
                 )
+                if (
+                    kv_bytes_per_token is not None
+                    and affine_prefill
+                    and dtype_size != base_dtype_size
+                    and isinstance(actual_kv_cache_layers, int)
+                    and actual_kv_cache_layers > 0
+                ):
+                    # Indexer stays exact BF16 even when main K/V is affine8.
+                    idx_dim = getattr(
+                        getattr(config, "text_config", None) or config,
+                        "indexer_head_dim",
+                        128,
+                    )
+                    if isinstance(idx_dim, int) and idx_dim > 0:
+                        kv_bytes_per_token += float(
+                            actual_kv_cache_layers
+                            * idx_dim
+                            * (base_dtype_size - dtype_size)
+                        )
             if (
                 kv_bytes_per_token is None
                 and estimate_mla_kv_bytes_per_token is not None
@@ -17466,7 +17508,13 @@ class Scheduler:
         }.get(scheme, "TurboQuantKVCache")
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
-                layer_cache_types[idx] = packed_type
+                if (
+                    scheme == "affine8"
+                    and layer_cache_types[idx] in ("QSAKVCache", "QSAQuantizedKVCache")
+                ):
+                    layer_cache_types[idx] = "QSAQuantizedKVCache"
+                else:
+                    layer_cache_types[idx] = packed_type
 
         # The depth is keyed off the same eligibility gate the request path
         # uses, not the rewritten names: models whose convertible caches sit

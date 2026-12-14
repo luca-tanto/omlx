@@ -938,6 +938,12 @@ def clear_group_sums() -> None:
     _ROUTE_ARMED.sums = None
 
 
+def _is_m3_non_nax() -> bool:
+    """Apple Silicon non-NAX, non-M1 GPUs (M2/M3/M4) where MLX 0.32 stock qmm
+    beats sg8 on K>=2048 single/grouped verify projections at M=4..6."""
+    return not is_nax_available() and not m1_verify_qmv.enabled()
+
+
 def sg8_swiglu_eligible(gate, up, x) -> bool:
     """Gate and up share geometry and quantization, and rows fit sg8."""
     import mlx.nn as nn
@@ -957,6 +963,8 @@ def sg8_swiglu_eligible(gate, up, x) -> bool:
     ):
         return False
     rows = x.shape[0] * x.shape[1]
+    if _is_m3_non_nax() and rows != 4:
+        return False
     K = x.shape[2]
     N = gate.scales.shape[0]
     return sg8_eligible(
@@ -1359,6 +1367,8 @@ def sg8_group_eligible(linears, x) -> bool:
         return False
     rows = x.shape[0] * x.shape[1]
     K = x.shape[2]
+    if _is_m3_non_nax() and K >= 2048:
+        return False
     first = linears[0]
     if any(
         isinstance(linear, nn.QuantizedLinear)
@@ -1741,6 +1751,32 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     m1 = _m1_route(rows, K, N, bits, group_size, dtype)
     if m1:
         return m1
+    if _is_m3_non_nax():
+        # Measured chained-stream winners on M3 Max (MLX 0.32.5):
+        # - HC up (K<=512, N>=1024, M=4..8): sg8 wins 1.24x-1.55x.
+        # - GDN qkv (K>=2048, N>=8192, M=2..3) & out (K>=4096, M=3): m1_qmm wins 1.15x-1.70x.
+        # - Target lm_head (N>=100k, M=4): vk msg wins 1.11x over sg8 & beats stock.
+        # - Other K>=2048 single projections at M=2..6: stock qmm wins 1.14x-1.28x over sg8.
+        if (
+            int(bits) == 4
+            and int(group_size) in (32, 64, 128)
+            and dtype in (mx.bfloat16, mx.float16)
+            and int(K) % 64 == 0
+            and int(N) % 4 == 0
+        ):
+            if int(K) >= 2048 and 8192 <= int(N) < 100000 and rows in (2, 3):
+                return "m1"
+            if int(K) >= 4096 and 2048 <= int(N) < 100000 and rows == 3:
+                return "m1"
+        if int(N) >= 100000 and rows == 4 and vk_eligible(rows, K, N, bits, group_size, dtype):
+            return "vk"
+        if int(K) <= 512 and sg8_eligible(rows, K, N, bits, group_size, dtype):
+            return "sg8"
+        if int(K) >= 2048 and rows <= 6:
+            return None
+        if mma_eligible(rows, K, N, bits, group_size, dtype):
+            return "mma"
+        return None
     if sg8_eligible(rows, K, N, bits, group_size, dtype):
         if rows < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available():
             return None

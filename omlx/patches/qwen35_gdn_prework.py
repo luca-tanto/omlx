@@ -2514,7 +2514,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # and both cache states.
         batch = inputs.shape[0]
         armed_row_exact = is_row_exact_armed()
-        row_exact = batch == 1 or armed_row_exact
+        row_exact = (batch == 1 and length == 1) or armed_row_exact
         if (
             l2_norm
             and _QWEN4_VERIFY_FUSED
@@ -2524,7 +2524,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
             and (
-                (batch == 1 and (length == 1 or armed_row_exact))
+                batch == 1
                 or (batch > 1 and (not armed_row_exact or batch * length <= _QWEN4_VERIFY_MAX_ROWS))
             )
         ):
