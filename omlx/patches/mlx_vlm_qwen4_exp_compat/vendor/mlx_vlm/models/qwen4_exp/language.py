@@ -55,7 +55,7 @@ from ..qwen3_5.language import (
 from ..qwen3_5 import language as q35_language
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
-from .qsa_batch_rows import batched_rows_attention
+from .qsa_batch_rows import batched_rows_attention, quantize_pooled_i8
 from .qsa_fast import (
     _portable_indexer_head_scores,
     batched_causal_block_selection,
@@ -401,6 +401,9 @@ class _QSAIndexerCache:
         self._pooled_index_offset = 0
         self._pooled_index_ratio = None
         self._pooled_index_tag = None
+        self._pooled_index_keys_i8 = None
+        self._pooled_index_scales_i8 = None
+        self._pooled_index_i8_offset = 0
 
     def pooled_indexer_keys(
         self,
@@ -468,6 +471,50 @@ class _QSAIndexerCache:
             )
         return self._pooled_index_keys[:, : self._pooled_index_offset]
 
+    def pooled_indexer_keys_i8(self) -> Optional[tuple[mx.array, mx.array]]:
+        """Incrementally maintain symmetric per-block INT8 pooled indexer keys."""
+        if (
+            self._pooled_index_keys is None
+            or self._pooled_index_offset <= 0
+            or int(self._pooled_index_keys.shape[0]) != 1
+            or int(self._pooled_index_keys.shape[-1]) != 128
+        ):
+            return None
+        complete_blocks = self._pooled_index_offset
+        if self._pooled_index_i8_offset > complete_blocks:
+            self._pooled_index_i8_offset = complete_blocks
+        start_block = self._pooled_index_i8_offset
+        if start_block < complete_blocks:
+            q_chunk, s_chunk = quantize_pooled_i8(
+                self._pooled_index_keys[:, start_block:complete_blocks, :]
+            )
+            cap = int(self._pooled_index_keys.shape[1])
+            cur_cap = (
+                0
+                if self._pooled_index_keys_i8 is None
+                else int(self._pooled_index_keys_i8.shape[1])
+            )
+            if complete_blocks > cur_cap:
+                new_cap = max(cap, complete_blocks)
+                new_q = mx.zeros((1, new_cap, 128), dtype=mx.int8)
+                new_s = mx.zeros((1, new_cap), dtype=s_chunk.dtype)
+                if self._pooled_index_keys_i8 is not None and start_block:
+                    new_q[:, :start_block, :] = self._pooled_index_keys_i8[
+                        :, :start_block, :
+                    ]
+                    new_s[:, :start_block] = self._pooled_index_scales_i8[
+                        :, :start_block
+                    ]
+                self._pooled_index_keys_i8 = new_q
+                self._pooled_index_scales_i8 = new_s
+            self._pooled_index_keys_i8[:, start_block:complete_blocks, :] = q_chunk
+            self._pooled_index_scales_i8[:, start_block:complete_blocks] = s_chunk
+            self._pooled_index_i8_offset = complete_blocks
+        return (
+            self._pooled_index_keys_i8[:, :complete_blocks, :],
+            self._pooled_index_scales_i8[:, :complete_blocks],
+        )
+
     def _trim_indexer(self, length: int):
         self._index_offset = min(self._index_offset, max(0, int(length)))
         # Trim leaves completed prefix blocks intact; only re-pool the new tail.
@@ -475,6 +522,10 @@ class _QSAIndexerCache:
             self._pooled_index_offset = min(
                 self._pooled_index_offset,
                 self._index_offset // self._pooled_index_ratio,
+            )
+            self._pooled_index_i8_offset = min(
+                self._pooled_index_i8_offset,
+                self._pooled_index_offset,
             )
         else:
             self._invalidate_pooled_indexer()
@@ -486,6 +537,8 @@ class _QSAIndexerCache:
             self._index_keys,
             self._index_position_ids,
             self._pooled_index_keys,
+            self._pooled_index_keys_i8,
+            self._pooled_index_scales_i8,
         ):
             if array is not None:
                 size += array.nbytes
@@ -2394,6 +2447,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     compress_ratio=self.indexer.compress_ratio,
                     block_topk=self.indexer.block_topk,
                     scale=self.scale,
+                    pooled_i8=cache.pooled_indexer_keys_i8(),
                 )
             if fast_out is not None:
                 outputs.append(fast_out)
@@ -2481,6 +2535,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             compress_ratio=self.indexer.compress_ratio,
             block_topk=self.indexer.block_topk,
             scale=self.scale,
+            pooled_i8=cache.pooled_indexer_keys_i8(),
         )
         if output is None:
             output = contiguous_causal_gathered_qsa_decode(
@@ -5816,9 +5871,6 @@ class Qwen4ExpModel(nn.Module):
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
         if cache is None:
             cache = [None] * len(self.layers)
-        for layer_cache in cache:
-            if hasattr(layer_cache, "_qwen3_5_decode_left_padding"):
-                delattr(layer_cache, "_qwen3_5_decode_left_padding")
 
         fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(
