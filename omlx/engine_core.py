@@ -573,7 +573,9 @@ class EngineCore:
         max_steps = self.config.decode_burst_max_steps
         started = time.monotonic()
         outputs = [self.scheduler.step()]
-        if max_steps <= 1:
+        from .utils.capacity import MAX_CAPACITY, get_capacity_controller
+
+        if max_steps <= 1 or get_capacity_controller().capacity < MAX_CAPACITY:
             return outputs
         # Adaptive budget: single active request -> aggressive (nothing else to
         # stay responsive to); concurrent -> tight to keep admission/abort low.

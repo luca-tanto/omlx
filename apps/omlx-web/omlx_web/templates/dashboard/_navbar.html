@@ -324,6 +324,56 @@
                         :aria-label="window.t('status.layout.customize')">
                     <i data-lucide="settings-2" class="w-4 h-4"></i>
                 </button>
+                <!-- Inference Capacity Quick Slider -->
+                <div class="relative"
+                     @mouseenter="capacityDropdown = true"
+                     @mouseleave="capacityDropdown = false"
+                     @focusin="capacityDropdown = true"
+                     @focusout="if (!$el.contains($event.relatedTarget)) capacityDropdown = false"
+                     @keydown.escape="capacityDropdown = false">
+                    <button type="button"
+                            @click="capacityDropdown = !capacityDropdown"
+                            aria-haspopup="true"
+                            :aria-expanded="capacityDropdown ? 'true' : 'false'"
+                            class="px-2.5 py-1.5 rounded-full text-xs font-medium transition-all duration-200 flex items-center gap-1 cursor-pointer border"
+                            :class="(globalSettings.server.capacity || 100) < 100
+                                ? 'text-amber-600 bg-amber-50 border-amber-200 hover:bg-amber-100'
+                                : (activeTheme === 'dark'
+                                    ? 'text-neutral-300 border-neutral-700 hover:bg-neutral-700'
+                                    : 'text-neutral-600 border-neutral-200 hover:text-neutral-900 hover:bg-neutral-100')"
+                            title="Inference Capacity (Duty Cycle + macOS QoS)">
+                        <i data-lucide="gauge" class="w-3.5 h-3.5"></i>
+                        <span x-text="(globalSettings.server.capacity || 100) + '%'"></span>
+                    </button>
+                    <div x-show="capacityDropdown"
+                         x-transition:enter="transition ease-out duration-150"
+                         x-transition:enter-start="opacity-0 translate-y-1"
+                         x-transition:enter-end="opacity-100 translate-y-0"
+                         x-transition:leave="transition ease-in duration-100"
+                         x-transition:leave-start="opacity-100 translate-y-0"
+                         x-transition:leave-end="opacity-0 translate-y-1"
+                         class="absolute right-0 mt-1.5 w-64 bg-white rounded-xl shadow-lg border border-neutral-200 p-4 z-[60]"
+                         x-cloak>
+                        <div class="flex items-center justify-between mb-2">
+                            <span class="text-xs font-semibold text-neutral-700">Inference Capacity</span>
+                            <span class="text-xs font-mono font-bold"
+                                  :class="(globalSettings.server.capacity || 100) < 100 ? 'text-amber-600' : 'text-neutral-900'"
+                                  x-text="(globalSettings.server.capacity || 100) + '%'"></span>
+                        </div>
+                        <input type="range" min="20" max="100" step="10"
+                               :value="globalSettings.server.capacity || 100"
+                               @input="globalSettings.server.capacity = Number($event.target.value)"
+                               @change="setCapacity($event.target.value)"
+                               style="width:100%; accent-color:#f59e0b; cursor:pointer;">
+                        <div class="flex justify-between text-xs text-neutral-400 mt-1">
+                            <button type="button" @click="setCapacity(20)" class="hover:text-neutral-900 cursor-pointer">20%</button>
+                            <button type="button" @click="setCapacity(50)" class="hover:text-neutral-900 cursor-pointer">50%</button>
+                            <button type="button" @click="setCapacity(80)" class="hover:text-neutral-900 cursor-pointer">80%</button>
+                            <button type="button" @click="setCapacity(100)" class="hover:text-neutral-900 cursor-pointer">100%</button>
+                        </div>
+                        <p class="text-xs text-neutral-400 mt-2">Paces GPU/RAM duty cycle and shifts CPU to macOS Utility QoS below 100%. Instant, no restart.</p>
+                    </div>
+                </div>
                 <!-- Theme Select -->
                 <div class="relative"
                      @mouseenter="themeDropdown = true"

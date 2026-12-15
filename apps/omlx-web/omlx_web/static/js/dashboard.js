@@ -177,11 +177,12 @@
             activeTab: 'global',
             settingsDropdown: false,
             themeDropdown: false,
+            capacityDropdown: false,
 
             // Global settings
             globalSettings: {
                 base_path: '',
-                server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
+                server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, capacity: 100, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
@@ -1516,6 +1517,7 @@
                             burst_decode_mode: this.globalSettings.server.burst_decode_mode,
                             preserve_mid_system_cache: this.globalSettings.server.preserve_mid_system_cache,
                             gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
+                            capacity: Number(this.globalSettings.server.capacity || 100),
                             distributed_inference_enabled: this.globalSettings.server.distributed_inference_enabled,
                             max_audio_upload_size: this.globalSettings.server.max_audio_upload_size,
                             tls_enabled: this.globalSettings.tls.enabled,
@@ -7853,6 +7855,26 @@
                 this.theme = theme;
                 localStorage.setItem(THEME_STORAGE_KEY, this.theme);
                 this.applyTheme();
+            },
+
+            async setCapacity(val) {
+                const cap = Math.max(20, Math.min(100, Math.round(Number(val) / 10) * 10));
+                this.globalSettings.server.capacity = cap;
+                try {
+                    const resp = await fetch('/admin/api/capacity', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ capacity: cap })
+                    });
+                    if (resp.ok) {
+                        const data = await resp.json();
+                        if (data && typeof data.capacity === 'number') {
+                            this.globalSettings.server.capacity = data.capacity;
+                        }
+                    }
+                } catch (e) {
+                    console.warn('Failed to update capacity:', e);
+                }
             },
 
             setEnhancedReadability(enabled) {

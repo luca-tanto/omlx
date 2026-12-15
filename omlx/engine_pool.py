@@ -543,6 +543,10 @@ class EnginePool:
 
     def _gpu_keep_warm_needed(self) -> bool:
         """True when a model is resident, idle, and used within the idle window."""
+        from .utils.capacity import MAX_CAPACITY, get_capacity_controller
+
+        if get_capacity_controller().capacity < MAX_CAPACITY:
+            return False
         now = time.time()
         last_request = self._gpu_keep_warm_last_active
         loaded = False

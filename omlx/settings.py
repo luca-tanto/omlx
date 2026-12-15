@@ -224,6 +224,10 @@ class ServerSettings:
     # 5 minutes). A client that talks to the server less often than this pays
     # the first-command stall on every request; raise it to cover that gap.
     gpu_keep_warm_idle_window: float = 300.0
+    # Inference duty-cycle capacity percentage (20..100 in 10% steps).
+    # 100 = full throttle; <100 paces GPU/RAM between chunks & steps and
+    # switches the inference thread to macOS Utility QoS (E-core friendly).
+    capacity: int = 100
 
     def max_audio_upload_bytes(self) -> int:
         """Configured audio upload limit in bytes. Non-positive sizes raise ValueError."""
@@ -276,7 +280,14 @@ class ServerSettings:
             gpu_keep_warm_idle_window=float(
                 data.get("gpu_keep_warm_idle_window", 300.0)
             ),
+            capacity=cls._snap_capacity(data.get("capacity", 100)),
         )
+
+    @staticmethod
+    def _snap_capacity(value: Any) -> int:
+        from .utils.capacity import snap_capacity
+
+        return snap_capacity(value)
 
 
 @dataclass
@@ -1921,6 +1932,12 @@ class GlobalSettings:
             errors.append("gpu_keep_warm_interval must be finite")
         if not math.isfinite(self.server.gpu_keep_warm_idle_window):
             errors.append("gpu_keep_warm_idle_window must be finite")
+        from .utils.capacity import VALID_CAPACITIES
+
+        if self.server.capacity not in VALID_CAPACITIES:
+            errors.append(
+                f"Invalid capacity: {self.server.capacity} (must be one of {VALID_CAPACITIES})"
+            )
 
         # Memory guard tier validation
         if self.memory.memory_guard_tier not in VALID_MEMORY_GUARD_TIERS:

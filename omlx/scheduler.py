@@ -4878,7 +4878,11 @@ class Scheduler:
                 prompt_cache=prompt_cache,
             )
 
+        from .utils.capacity import get_capacity_controller
+
+        _cap_ctrl = get_capacity_controller()
         while input_arr.shape[1] > 0:
+            _cap_ctrl.apply_qos()
             _trace_chunk_start = time.perf_counter()
             _trace_processed_before = processed_tokens
             # No-op until a chunk has shaped the caches, then sizes them once.
@@ -5147,6 +5151,13 @@ class Scheduler:
                 total_tokens=total_length,
                 loop_label="external",
             )
+
+            if _cap_ctrl.capacity < 100:
+                _cap_ctrl.pace(
+                    time.perf_counter() - _trace_chunk_start,
+                    sync_fn=lambda: (mx.synchronize(), Scheduler._clear_cache(self)),
+                    cancel_check=lambda: request.request_id in self._pending_abort_ids,
+                )
 
             # Check for pending aborts between prefill chunks.
             abort_uids = self._check_pending_aborts_for_uids(
@@ -7145,6 +7156,11 @@ class Scheduler:
                 cap,
             )
             size = cap
+        from .utils.capacity import get_capacity_controller
+
+        cap_chunk = get_capacity_controller().prefill_chunk_cap()
+        if cap_chunk and size > cap_chunk:
+            size = max(cap_chunk, self._prefill_min_chunk_tokens)
         return size
 
     def _base_prefill_step_size(
@@ -7859,6 +7875,16 @@ class Scheduler:
             if self._prefill_tps_best is None or rate > self._prefill_tps_best:
                 self._prefill_tps_best = rate
         self._accrue_decode_debt(chunk_dt)
+        from .utils.capacity import get_capacity_controller
+
+        _chunk_cap = get_capacity_controller()
+        if _chunk_cap.capacity < 100:
+            _chunk_rids = tuple(p.state.request.request_id for p in plans)
+            _chunk_cap.pace(
+                chunk_dt,
+                sync_fn=mx.synchronize,
+                cancel_check=lambda: any(rid in self._pending_abort_ids for rid in _chunk_rids),
+            )
         done = [plan.state.tokens_remaining.shape[1] == 0 for plan in plans]
         for index, plan in enumerate(plans):
             state = plan.state
@@ -12830,6 +12856,9 @@ class Scheduler:
         return aborted
 
     def abort_request(self, request_id: str, keep_cache: bool = False) -> bool:
+        from .utils.capacity import get_capacity_controller
+
+        get_capacity_controller().wake()
         """
         Enqueue a request for deferred abort.
 
@@ -16465,6 +16494,10 @@ class Scheduler:
         Returns:
             SchedulerOutput with results of this step
         """
+        from .utils.capacity import get_capacity_controller
+
+        _step_cap = get_capacity_controller()
+        _step_cap.apply_qos()
         output = SchedulerOutput()
         prefill_forwards = getattr(self, "_prefill_forwards", 0)
 
@@ -16596,6 +16629,8 @@ class Scheduler:
                 self._repay_decode_debt(_decode_dt)
                 self._sample_row_decode_rate(len(responses), _decode_dt)
                 self._sample_decode_rate(len(responses), _decode_dt)
+                if _step_cap.capacity < 100 and _decode_dt >= 0.002:
+                    _step_cap.pace(_decode_dt, accumulate=True)
                 output.has_work = True
 
                 if responses:

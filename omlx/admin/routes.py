@@ -820,6 +820,7 @@ class GlobalSettingsRequest(BaseModel):
     preserve_mid_system_cache: bool | None = None
     gpu_keep_warm_interval: float | None = None
     gpu_keep_warm_idle_window: float | None = None
+    capacity: int | None = None
     distributed_inference_enabled: bool | None = None
     max_audio_upload_size: str | None = None
 
@@ -4968,6 +4969,35 @@ async def restart_server(is_admin: bool = Depends(require_admin)):
     )
 
 
+@router.get("/api/capacity")
+async def admin_get_capacity(is_admin: bool = Depends(require_admin)):
+    from ..utils.capacity import get_capacity_controller
+
+    return {"capacity": get_capacity_controller().capacity}
+
+
+@router.post("/api/capacity")
+async def admin_set_capacity(
+    payload: dict,
+    is_admin: bool = Depends(require_admin),
+):
+    from ..utils.capacity import get_capacity_controller, normalize_capacity
+
+    if not isinstance(payload, dict) or "capacity" not in payload:
+        raise HTTPException(status_code=400, detail="Missing 'capacity' field")
+    try:
+        cap = normalize_capacity(int(payload["capacity"]))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    get_capacity_controller().set_capacity(cap)
+    gs = _get_global_settings()
+    if gs is not None:
+        gs.server.capacity = cap
+        await _save_global_settings_async(gs)
+    logger.info("Inference capacity set to %d%% (admin)", cap)
+    return {"capacity": cap}
+
+
 @router.get("/api/global-settings")
 async def get_global_settings(is_admin: bool = Depends(require_admin)):
     """
@@ -5206,6 +5236,11 @@ def _global_settings_response(global_settings):
                 global_settings.server,
                 "gpu_keep_warm_idle_window",
                 300.0,
+            ),
+            "capacity": getattr(
+                global_settings.server,
+                "capacity",
+                100,
             ),
             "distributed_inference_enabled": getattr(
                 global_settings.server,
@@ -5571,6 +5606,17 @@ async def update_global_settings(
                 global_settings.server.gpu_keep_warm_interval, window
             )
         runtime_applied.append("gpu_keep_warm_idle_window")
+    if request.capacity is not None:
+        from ..utils.capacity import get_capacity_controller, normalize_capacity
+
+        try:
+            cap = normalize_capacity(int(request.capacity))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        global_settings.server.capacity = cap
+        get_capacity_controller().set_capacity(cap)
+        runtime_applied.append("capacity")
+        logger.info("Inference capacity set to %d%%", cap)
     if request.distributed_inference_enabled is not None:
         # Route exposure and Bonjour publication are fixed at process startup,
         # so this intentionally takes effect after the normal settings restart.

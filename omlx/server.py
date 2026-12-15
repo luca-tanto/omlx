@@ -2753,6 +2753,11 @@ def init_server(
             else 300.0
         ),
     )
+    from .utils.capacity import get_capacity_controller, snap_capacity
+
+    get_capacity_controller().set_capacity(
+        snap_capacity(global_settings.server.capacity if global_settings else 100)
+    )
     from .cluster.pairing import configure_pairing_manager
     from .cluster.registry import (
         configure_cluster_registry,
@@ -4083,6 +4088,40 @@ async def _list_visible_models() -> list[ModelInfo]:
         models.sort(key=lambda m: m.id not in favorite_ids)
 
     return models
+
+
+@app.get("/v1/capacity")
+async def get_capacity(_: bool = Depends(verify_inference_api_key)):
+    """Return current inference duty-cycle capacity (20..100 in 10% steps)."""
+    from .utils.capacity import get_capacity_controller
+
+    return {"capacity": get_capacity_controller().capacity}
+
+
+@app.post("/v1/capacity")
+async def set_capacity_endpoint(
+    payload: dict,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Update live inference duty-cycle capacity (20..100 in 10% steps)."""
+    from .utils.capacity import get_capacity_controller, normalize_capacity
+
+    if not isinstance(payload, dict) or "capacity" not in payload:
+        raise HTTPException(status_code=400, detail="Missing 'capacity' field")
+    try:
+        cap = normalize_capacity(payload["capacity"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    get_capacity_controller().set_capacity(cap)
+    gs = _server_state.global_settings
+    if gs is not None:
+        gs.server.capacity = cap
+        try:
+            await asyncio.to_thread(gs.save)
+        except Exception as exc:
+            logger.warning("Failed to persist capacity setting: %s", exc)
+    logger.info("Inference capacity set to %d%%", cap)
+    return {"capacity": cap}
 
 
 @app.get("/v1/models", response_model=None)
